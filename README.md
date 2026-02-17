@@ -231,31 +231,107 @@ fi
 
 Create `presence-monitor.sh`:
 
+> **Note:** iPhones in sleep mode often don't respond to ping, causing false "away" detection. This script includes debounce logic to prevent false welcome announcements.
+
 ```bash
 #!/bin/bash
-export PATH="$HOME/.local/bin:$PATH"
+# Presence Monitor - triggers only on REAL arrival
+# With debounce to handle iPhone sleep mode
 
 DEVICE_IP="YOUR_PHONE_IP"
+DEVICE_MAC="XX:XX:XX:XX:XX:XX"  # Your phone's MAC (optional, for ARP fallback)
 STATE_FILE="/tmp/presence_state"
-CHECK_INTERVAL=60
+CHECK_INTERVAL=60  # seconds between checks
+AWAY_THRESHOLD=5   # consecutive "away" checks before marking as really away (5 min)
+AWAY_COOLDOWN=1800 # 30 minutes - minimum time away before welcome triggers
 
-[ -f "$STATE_FILE" ] || echo "unknown" > "$STATE_FILE"
+export PATH="$HOME/.local/bin:$PATH"
+
+[ -f "$STATE_FILE" ] || echo '{"state": "unknown", "away_count": 0, "last_home": 0}' > "$STATE_FILE"
+
+check_presence() {
+    # Try ping first (faster)
+    if ping -c 2 -W 1 "$DEVICE_IP" &>/dev/null; then
+        echo "detected"
+        return
+    fi
+    # Fallback to ARP (catches devices that don't respond to ping)
+    if [ -n "$DEVICE_MAC" ] && ip neigh show | grep -qi "$DEVICE_MAC"; then
+        echo "detected"
+        return
+    fi
+    echo "not_detected"
+}
+
+trigger_arrival() {
+    echo "[$(date)] Arrived home - announcing on HomePod"
+    
+    export HOMEPOD_ID="XX:XX:XX:XX:XX:XX"
+    export HOMEPOD_VOICE="en-US-AriaNeural"
+    export ANNOUNCE_TEXT="Welcome home!"
+    
+    /opt/openclaw-voice-router/homepod_announce.sh 2>&1 || echo "HomePod announce failed"
+}
+
+echo "[$(date)] Presence monitor started (interval: ${CHECK_INTERVAL}s, away_threshold: ${AWAY_THRESHOLD} checks)"
 
 while true; do
-    PREV=$(cat "$STATE_FILE")
-    CURR=$(ping -c 1 -W 2 "$DEVICE_IP" &>/dev/null && echo "home" || echo "away")
+    NOW=$(date +%s)
     
-    if [ "$PREV" = "away" ] && [ "$CURR" = "home" ]; then
-        export HOMEPOD_ID="XX:XX:XX:XX:XX:XX"
-        export HOMEPOD_VOICE="en-US-AriaNeural"
-        export ANNOUNCE_TEXT="Welcome home!"
-        /opt/openclaw-voice-router/homepod_announce.sh
+    # Read current state
+    PREV_STATE=$(jq -r '.state // "unknown"' "$STATE_FILE" 2>/dev/null || echo "unknown")
+    AWAY_COUNT=$(jq -r '.away_count // 0' "$STATE_FILE" 2>/dev/null || echo "0")
+    LAST_HOME=$(jq -r '.last_home // 0' "$STATE_FILE" 2>/dev/null || echo "0")
+    
+    DETECTION=$(check_presence)
+    
+    if [ "$DETECTION" = "detected" ]; then
+        # Device detected!
+        
+        if [ "$PREV_STATE" = "away" ]; then
+            # Was REALLY away, now back
+            TIME_AWAY=$((NOW - LAST_HOME))
+            
+            if [ $TIME_AWAY -ge $AWAY_COOLDOWN ]; then
+                # Away for 30+ min = real arrival
+                trigger_arrival
+            else
+                echo "[$(date)] Back but was away only ${TIME_AWAY}s - no announcement"
+            fi
+        fi
+        
+        # Update state: home
+        echo "{\"state\": \"home\", \"away_count\": 0, \"last_home\": $NOW}" > "$STATE_FILE"
+        
+    else
+        # Device not detected
+        NEW_AWAY_COUNT=$((AWAY_COUNT + 1))
+        
+        if [ "$PREV_STATE" = "home" ] || [ "$PREV_STATE" = "maybe_away" ]; then
+            if [ $NEW_AWAY_COUNT -ge $AWAY_THRESHOLD ]; then
+                # Enough failed checks = really away
+                echo "[$(date)] Confirmed away after $NEW_AWAY_COUNT checks"
+                echo "{\"state\": \"away\", \"away_count\": $NEW_AWAY_COUNT, \"last_home\": $LAST_HOME}" > "$STATE_FILE"
+            else
+                # Not enough fails yet = maybe away (device might be sleeping)
+                echo "[$(date)] Maybe away (check $NEW_AWAY_COUNT/$AWAY_THRESHOLD)"
+                echo "{\"state\": \"maybe_away\", \"away_count\": $NEW_AWAY_COUNT, \"last_home\": $LAST_HOME}" > "$STATE_FILE"
+            fi
+        else
+            # Already marked as away, just update count
+            echo "{\"state\": \"away\", \"away_count\": $NEW_AWAY_COUNT, \"last_home\": $LAST_HOME}" > "$STATE_FILE"
+        fi
     fi
     
-    echo "$CURR" > "$STATE_FILE"
     sleep $CHECK_INTERVAL
 done
 ```
+
+**Key features:**
+- **Debounce**: Requires 5 consecutive failed checks (5 min) to mark as "away"
+- **Cooldown**: Welcome only triggers after 30+ minutes of confirmed absence
+- **ARP fallback**: Catches devices even when they don't respond to ping
+- **No false triggers**: iPhone sleep mode won't cause repeated welcomes
 
 ## Calendar Reminders
 
